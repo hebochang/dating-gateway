@@ -1,0 +1,11 @@
+.git
+.github
+.idea
+.tools
+.env*
+**/.env*
+**/.certs
+work
+bin
+coverage.out
+.DS_Store
