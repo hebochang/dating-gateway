@@ -15,11 +15,11 @@ import (
 	"github.com/coder/websocket"
 )
 
-// WebSocketGateway serves GET /v1/ws. The first text frame must be
-// {"type":"authenticate","token":"<access JWT>"}. Tokens in URLs are rejected.
-// Commands use {"type":"command","request_id":"...","operation":"chat.send",
-// "idempotency_key":"...","payload":{...protobuf JSON...}}.
-// Every allowed command crosses the same Gateway.Handler auth/RPC boundary as HTTP.
+// WebSocketGateway 提供 GET /v1/ws。第一个文本帧必须是
+// {"type":"authenticate","token":"<access JWT>"}。URL 中的令牌会被拒绝。
+// 命令使用 {"type":"command","request_id":"...","operation":"chat.send",
+// "idempotency_key":"...","payload":{...protobuf JSON...}}。
+// 每个允许的命令都经过与 HTTP 相同的 Gateway.Handler 认证和 RPC 边界。
 type WebSocketGateway struct {
 	gateway     *Gateway
 	options     config.WebSocket
@@ -55,7 +55,7 @@ type socketResponse struct {
 	ExpiresAt    int64           `json:"expires_at,omitempty"`
 }
 
-// NewWebSocketGateway accepts an interaction/game Gateway and validated limits.
+// NewWebSocketGateway 接收互动或游戏 Gateway，以及已校验的限制。
 func NewWebSocketGateway(gateway *Gateway, options config.WebSocket) (*WebSocketGateway, error) {
 	if gateway == nil || gateway.Admin {
 		return nil, errors.New("WebSocket requires an app gateway")
@@ -113,7 +113,7 @@ func (s *WebSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.untrack(connection)
 
-	// Hijacked HTTP requests must not define the lifetime of the socket.
+	// 被劫持的 HTTP 请求不得决定套接字的生命周期。
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	authenticated := make(chan time.Time, 1)
@@ -199,7 +199,7 @@ func (s *WebSocketGateway) reject(ctx context.Context, connection *websocket.Con
 func (s *WebSocketGateway) monitor(ctx context.Context, cancel context.CancelFunc, connection *websocket.Conn, authenticated <-chan time.Time) {
 	defer cancel()
 	interval := time.Duration(s.options.HeartbeatSeconds) * time.Second
-	// Stagger sockets opened together so reconnect bursts do not synchronize heartbeats.
+	// 错开同时建立的套接字，避免重连高峰让心跳同步。
 	heartbeat := time.NewTimer(time.Duration(float64(interval) * (0.8 + rand.Float64()*0.4)))
 	defer heartbeat.Stop()
 	var expires <-chan time.Time
@@ -234,15 +234,15 @@ func (s *WebSocketGateway) monitor(ctx context.Context, cancel context.CancelFun
 	}
 }
 
-// Active counts reserved handshakes and live sockets, including unauthenticated sockets.
+// Active 统计已预留的握手和存活套接字，包括尚未认证的套接字。
 func (s *WebSocketGateway) Active() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.active
 }
 
-// Close rejects new handshakes, sends GoingAway, and waits for socket handlers.
-// If the caller's deadline elapses, remaining sockets are forcibly closed.
+// Close 拒绝新握手，发送 GoingAway，并等待套接字处理器结束。
+// 如果调用方的截止时间已到，剩余套接字会被强制关闭。
 func (s *WebSocketGateway) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closing {
@@ -335,7 +335,7 @@ func writeSocketJSON(ctx context.Context, connection *websocket.Conn, value any)
 	return connection.Write(writeContext, websocket.MessageText, contents)
 }
 
-// socketHTTPResponse adapts the shared HTTP authorization path without a network hop.
+// socketHTTPResponse 复用共享的 HTTP 鉴权路径，不经过网络跳转。
 type socketHTTPResponse struct {
 	headers  http.Header
 	status   int

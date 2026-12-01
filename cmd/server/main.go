@@ -41,7 +41,7 @@ func runAPI(c config.Config, gateway *transport.Gateway) error {
 	}
 	rc.ServiceConf, rc.Host, rc.Port = c.ServiceConf, c.HTTP.Host, c.HTTP.Port
 	rc.Timeout, rc.MaxBytes = c.HTTP.TimeoutMS, c.HTTP.MaxBytes
-	// Built-in HTTP breaker treats intentional 501 placeholders as service failures.
+	// 内置 HTTP 熔断器会把有意返回的 501 占位响应当成服务故障。
 	rc.Middlewares.Breaker = false
 	rc.Middlewares.Log = false
 	rc.Middlewares.Gunzip = false

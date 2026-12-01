@@ -5,7 +5,7 @@ go 1.25.0
 toolchain go1.27.4
 
 require (
-	github.com/99xiangqin/dating-shared v0.1.0
+	github.com/99xiangqin/dating-shared v0.3.0
 	github.com/golang-jwt/jwt/v4 v4.5.2
 	github.com/zeromicro/go-zero v1.11.0
 	google.golang.org/grpc v1.84.0

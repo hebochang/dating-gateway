@@ -16,7 +16,7 @@ import (
 	"github.com/99xiangqin/dating-shared/api"
 	"github.com/99xiangqin/dating-shared/tlsutil"
 
-	// Register each domain descriptor used to resolve HTTP and WebSocket routes.
+	// 注册用于解析 HTTP 和 WebSocket 路由的各个域描述符。
 	_ "github.com/99xiangqin/dating-shared/gen/dating/account/v1"
 	_ "github.com/99xiangqin/dating-shared/gen/dating/discovery/v1"
 	_ "github.com/99xiangqin/dating-shared/gen/dating/game/v1"
@@ -74,7 +74,7 @@ func NewGateway(c config.Config) (*Gateway, error) {
 			g.Close()
 			return nil, fmt.Errorf("unknown RPC backend %q", domain)
 		}
-		// Domains on one listener can share a connection if their dial settings match.
+		// 同一监听器上的域，在拨号设置一致时可以共用连接。
 		for previous, connection := range g.Backends {
 			if config.RPCGroup(previous) == group && reflect.DeepEqual(c.Backends[previous], clientConfig) {
 				g.Backends[domain] = connection
@@ -84,9 +84,9 @@ func NewGateway(c config.Config) (*Gateway, error) {
 		if g.Backends[domain] != nil {
 			continue
 		}
-		// The duration middleware includes the request body on RPC errors.
+		// 耗时中间件会在 RPC 出错时带上请求体。
 		clientConfig.Middlewares.Duration = false
-		// Placeholder RPCs intentionally return Unimplemented on every call.
+		// 占位 RPC 有意在每次调用时返回 Unimplemented。
 		clientConfig.Middlewares.Breaker = false
 		var options []zrpc.ClientOption
 		if c.Security.TLS.Enabled {
@@ -224,7 +224,7 @@ func (g *Gateway) Handler(route Route) http.HandlerFunc {
 }
 
 func (g *Gateway) Check(ctx context.Context) error {
-	// Keep unrelated routes serving during a single-domain outage.
+	// 单个域故障时，无关路由继续提供服务。
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	healthy := make(chan bool, len(g.connections))

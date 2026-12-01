@@ -46,6 +46,14 @@ func bufListener(t *testing.T, server *grpc.Server) *bufconn.Listener {
 	return listener
 }
 
+type accountLoginFixture struct {
+	accountv1.UnimplementedAccountServiceServer
+}
+
+func (accountLoginFixture) Login(context.Context, *accountv1.LoginRequest) (*accountv1.LoginResponse, error) {
+	return &accountv1.LoginResponse{UserId: "user-1", AccessToken: "app-fixture-token", RefreshToken: "app-fixture-refresh", IsNewUser: true}, nil
+}
+
 func testGateway(t *testing.T) (*Gateway, <-chan observedRPC) {
 	t.Helper()
 	observations := make(chan observedRPC, 32)
@@ -64,7 +72,7 @@ func testGateway(t *testing.T) (*Gateway, <-chan observedRPC) {
 	if err := json.Unmarshal(api.RoutesJSON, &gateway.Routes); err != nil {
 		t.Fatal(err)
 	}
-	accountv1.RegisterAccountServiceServer(server, &accountv1.UnimplementedAccountServiceServer{})
+	accountv1.RegisterAccountServiceServer(server, accountLoginFixture{})
 	profilev1.RegisterProfileServiceServer(server, &profilev1.UnimplementedProfileServiceServer{})
 	discoveryv1.RegisterDiscoveryServiceServer(server, &discoveryv1.UnimplementedDiscoveryServiceServer{})
 	interactionv1.RegisterInteractionServiceServer(server, &interactionv1.UnimplementedInteractionServiceServer{})
@@ -171,15 +179,24 @@ func assertGatewayError(t *testing.T, response *httptest.ResponseRecorder, statu
 	}
 }
 
-func TestPublicLoginReachesUnimplementedRPC(t *testing.T) {
+func TestPublicWeChatLoginForwardsCodeAndReturnsAppSession(t *testing.T) {
 	gateway, observations := testGateway(t)
 	route := testRoute(t, gateway, "/v1/account/login")
-	request := httptest.NewRequest(route.Method, route.Path, strings.NewReader(`{"challengeId":"challenge","code":"123456","deviceId":"device"}`))
+	request := httptest.NewRequest(route.Method, route.Path, strings.NewReader(`{"code":"fixture-wechat-code","deviceId":"device"}`))
 	request.Header.Set("Idempotency-Key", "login-attempt-1")
 	request.Header.Set("X-Request-ID", "request-1")
 	response := httptest.NewRecorder()
 	gateway.Handler(route)(response, request)
-	assertGatewayError(t, response, http.StatusNotImplemented, "NOT_IMPLEMENTED")
+	var session struct {
+		UserID       string `json:"userId"`
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+		IsNewUser    bool   `json:"isNewUser"`
+	}
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &session) != nil ||
+		session.UserID != "user-1" || session.AccessToken == "" || session.RefreshToken == "" || !session.IsNewUser {
+		t.Fatal("public login did not forward the application session")
+	}
 	observed := readObservedRPC(t, observations)
 	if observed.method != route.RPCMethod || observed.metadata.Get("x-request-id")[0] != "request-1" {
 		t.Fatalf("unexpected forwarded method/metadata: %#v", observed)
@@ -187,8 +204,8 @@ func TestPublicLoginReachesUnimplementedRPC(t *testing.T) {
 	if value := observed.request.ProtoReflect().Get(observed.request.ProtoReflect().Descriptor().Fields().ByName("idempotency_key")).String(); value != "login-attempt-1" {
 		t.Fatalf("idempotency header was not injected into RPC request: %q", value)
 	}
-	if strings.Contains(response.Body.String(), "123456") || strings.Contains(response.Body.String(), "challenge") {
-		t.Fatal("sensitive input leaked through the error response")
+	if observed.request.(*accountv1.LoginRequest).GetCode() != "fixture-wechat-code" || strings.Contains(response.Body.String(), "fixture-wechat-code") {
+		t.Fatal("authorization code should only reach the account RPC")
 	}
 }
 
@@ -249,7 +266,7 @@ func TestGatewayHonorsBodyLimitAndRPCServiceAuthentication(t *testing.T) {
 	gateway, observations := testGateway(t)
 	route := testRoute(t, gateway, "/v1/account/login")
 	gateway.MaxBytes = 16
-	request := httptest.NewRequest(route.Method, route.Path, strings.NewReader(`{"challengeId":"more-than-sixteen-bytes"}`))
+	request := httptest.NewRequest(route.Method, route.Path, strings.NewReader(`{"code":"more-than-sixteen-bytes"}`))
 	response := httptest.NewRecorder()
 	gateway.Handler(route)(response, request)
 	assertGatewayError(t, response, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE")
