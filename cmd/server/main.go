@@ -22,14 +22,14 @@ func main() {
 	service.Run([]string{"api", "admin", "websocket"}, prepare)
 }
 
-func prepare(c config.Config, _ *dependencies.Clients) (service.Process, error) {
+func prepare(c config.Config, clients *dependencies.Clients) (service.Process, error) {
 	gateway, err := transport.NewGateway(c)
 	if err != nil {
 		return service.Process{}, err
 	}
 	start := func() error { return runAPI(c, gateway) }
 	if c.Role == "websocket" {
-		start = func() error { return runWebSocket(c, gateway) }
+		start = func() error { return runWebSocket(c, gateway, clients) }
 	}
 	return service.Process{Start: start, Check: gateway.Check, Close: gateway.Close}, nil
 }
@@ -55,7 +55,7 @@ func runAPI(c config.Config, gateway *transport.Gateway) error {
 	return nil
 }
 
-func runWebSocket(c config.Config, gateway *transport.Gateway) error {
+func runWebSocket(c config.Config, gateway *transport.Gateway, clients *dependencies.Clients) error {
 	if err := c.ServiceConf.SetUp(); err != nil {
 		return err
 	}
@@ -68,6 +68,9 @@ func runWebSocket(c config.Config, gateway *transport.Gateway) error {
 		return err
 	}
 	defer prometheus.Unregister(gauge)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go sockets.RunInboxWakeups(ctx, clients.Redis)
 	mux := http.NewServeMux()
 	mux.Handle("GET /v1/ws", sockets)
 	server := &http.Server{Addr: net.JoinHostPort(c.HTTP.Host, strconv.Itoa(c.HTTP.Port)), Handler: mux, ReadHeaderTimeout: 3 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384}

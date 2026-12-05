@@ -9,6 +9,8 @@ import (
 	inboxv1 "github.com/99xiangqin/dating-shared/gen/dating/inbox/v1"
 	interactionv1 "github.com/99xiangqin/dating-shared/gen/dating/interaction/v1"
 	profilev1 "github.com/99xiangqin/dating-shared/gen/dating/profile/v1"
+	"github.com/zeromicro/go-zero/zrpc"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -38,7 +40,11 @@ func (g *Gateway) invoke(ctx context.Context, route Route, input *dynamicpb.Mess
 	default:
 		output = dynamicpb.NewMessage(descriptor)
 	}
-	if err := g.Backends[route.Domain].Invoke(ctx, route.RPCMethod, input, output); err != nil {
+	var callOptions []grpc.CallOption
+	if route.RPCMethod == interactionv1.InteractionService_SendMessage_FullMethodName {
+		callOptions = append(callOptions, zrpc.WithCallTimeout(9*time.Second))
+	}
+	if err := g.Backends[route.Domain].Invoke(ctx, route.RPCMethod, input, output, callOptions...); err != nil {
 		return nil, err
 	}
 

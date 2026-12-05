@@ -8,11 +8,14 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/99xiangqin/dating-shared/config"
+	inboxv1 "github.com/99xiangqin/dating-shared/gen/dating/inbox/v1"
 	"github.com/coder/websocket"
+	"github.com/redis/go-redis/v9"
 )
 
 // WebSocketGateway 提供 GET /v1/ws。第一个文本帧必须是
@@ -30,11 +33,13 @@ type WebSocketGateway struct {
 	closing     bool
 	draining    chan struct{}
 	sessions    sync.WaitGroup
+	wakeups     inboxWakeups
 }
 
 type socketAuthentication struct {
-	Type  string `json:"type"`
-	Token string `json:"token"`
+	Type     string `json:"type"`
+	Token    string `json:"token"`
+	DeviceID string `json:"device_id,omitempty"`
 }
 
 type socketCommand struct {
@@ -86,6 +91,13 @@ func NewWebSocketGateway(gateway *Gateway, options config.WebSocket) (*WebSocket
 	}, nil
 }
 
+// RunInboxWakeups listens for new durable inbox records from interaction services.
+func (s *WebSocketGateway) RunInboxWakeups(ctx context.Context, redisClient redis.UniversalClient) {
+	if redisClient != nil {
+		s.wakeups.run(ctx, redisClient)
+	}
+}
+
 func (s *WebSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || r.URL.RawQuery != "" {
 		WriteError(w, http.StatusBadRequest, "INVALID_WEBSOCKET_REQUEST", newID())
@@ -133,21 +145,65 @@ func (s *WebSocketGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authenticated <- claims.ExpiresAt.Time
+	var watch *inboxWatch
+	var acks chan uint64
+	if authentication.DeviceID != "" {
+		if !validIdentifier(authentication.DeviceID) {
+			s.reject(ctx, connection, "INVALID_DEVICE_ID")
+			return
+		}
+		subscribeContext, stop := context.WithTimeout(ctx, 3*time.Second)
+		watch, err = s.wakeups.watch(subscribeContext, claims.Subject)
+		stop()
+		if err != nil {
+			_ = connection.Close(websocket.StatusTryAgainLater, "inbox delivery unavailable")
+			return
+		}
+		defer watch.remove()
+		unwatch := context.AfterFunc(watch.epoch, cancel)
+		defer unwatch()
+		acks = make(chan uint64, inboxBatchSize)
+	}
 	if err := writeSocketJSON(ctx, connection, socketResponse{
 		Type: "authenticated", ConnectionID: newID(), ExpiresAt: claims.ExpiresAt.Unix(),
 	}); err != nil {
 		return
 	}
 
+	if watch != nil {
+		backend := inboxv1.NewInboxServiceClient(s.gateway.Backends["interaction"])
+		go func() {
+			if err := pushInbox(s.deliveryContext(ctx, claims.Subject), connection, backend, watch, authentication.DeviceID, acks); err != nil {
+				cancel()
+			}
+		}()
+	}
+
 	for {
-		var command socketCommand
+		var command inboundSocketFrame
 		if err := readSocketJSON(ctx, connection, &command); err != nil {
 			if websocket.CloseStatus(err) == -1 && ctx.Err() == nil {
 				_ = connection.Close(websocket.StatusPolicyViolation, "invalid command frame")
 			}
 			return
 		}
-		response := s.dispatch(ctx, authentication.Token, command)
+		if command.Type == "ack" {
+			sequence, err := strconv.ParseUint(command.DeliverySequence, 10, 64)
+			if acks == nil || err != nil || sequence == 0 {
+				_ = connection.Close(websocket.StatusPolicyViolation, "invalid delivery acknowledgement")
+				return
+			}
+			select {
+			case acks <- sequence:
+			case <-ctx.Done():
+				return
+			default:
+				_ = connection.Close(websocket.StatusPolicyViolation, "too many delivery acknowledgements")
+				return
+			}
+			continue
+		}
+		response := s.dispatch(ctx, authentication.Token, command.socketCommand)
 		if err := writeSocketJSON(ctx, connection, response); err != nil {
 			return
 		}
@@ -170,7 +226,11 @@ func (s *WebSocketGateway) dispatch(ctx context.Context, token string, command s
 		response.Status, response.Error = http.StatusBadRequest, "UNKNOWN_OPERATION"
 		return response
 	}
-	requestContext, cancel := context.WithTimeout(ctx, 3*time.Second)
+	deadline := 3 * time.Second
+	if command.Operation == "chat.send" {
+		deadline = 10 * time.Second
+	}
+	requestContext, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
 	request, err := http.NewRequestWithContext(requestContext, route.Method, route.Path, bytes.NewReader(command.Payload))
 	if err != nil {
