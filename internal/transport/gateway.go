@@ -20,10 +20,7 @@ import (
 	_ "github.com/99xiangqin/dating-shared/gen/dating/account/v1"
 	_ "github.com/99xiangqin/dating-shared/gen/dating/discovery/v1"
 	_ "github.com/99xiangqin/dating-shared/gen/dating/game/v1"
-	_ "github.com/99xiangqin/dating-shared/gen/dating/inbox/v1"
-	_ "github.com/99xiangqin/dating-shared/gen/dating/interaction/v1"
 	_ "github.com/99xiangqin/dating-shared/gen/dating/moderation/v1"
-	_ "github.com/99xiangqin/dating-shared/gen/dating/profile/v1"
 	_ "github.com/99xiangqin/dating-shared/gen/dating/verification/v1"
 
 	"github.com/99xiangqin/dating-shared/auth"
@@ -205,8 +202,7 @@ func (g *Gateway) Handler(route Route) http.HandlerFunc {
 			}
 		}
 		ctx := metadata.NewOutgoingContext(r.Context(), metadata.Pairs("x-service-token", g.ServiceToken, "x-user-id", userID, "x-request-id", requestID, "idempotency-key", idempotencyKey))
-		output := dynamicpb.NewMessage(method.Output())
-		err = g.Backends[route.Domain].Invoke(ctx, route.RPCMethod, input, output)
+		output, err := g.invoke(ctx, route, input, method.Output(), userID)
 		if err != nil {
 			code, label := HTTPError(err)
 			WriteError(w, code, label, requestID)

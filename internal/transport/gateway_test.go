@@ -14,6 +14,7 @@ import (
 	"github.com/99xiangqin/dating-shared/auth"
 	"github.com/99xiangqin/dating-shared/config"
 	accountv1 "github.com/99xiangqin/dating-shared/gen/dating/account/v1"
+	commonv1 "github.com/99xiangqin/dating-shared/gen/dating/common/v1"
 	discoveryv1 "github.com/99xiangqin/dating-shared/gen/dating/discovery/v1"
 	gamev1 "github.com/99xiangqin/dating-shared/gen/dating/game/v1"
 	inboxv1 "github.com/99xiangqin/dating-shared/gen/dating/inbox/v1"
@@ -24,9 +25,12 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/zeromicro/go-zero/zrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -54,6 +58,50 @@ func (accountLoginFixture) Login(context.Context, *accountv1.LoginRequest) (*acc
 	return &accountv1.LoginResponse{UserId: "user-1", AccessToken: "app-fixture-token", RefreshToken: "app-fixture-refresh", IsNewUser: true}, nil
 }
 
+type profileFixture struct {
+	profilev1.UnimplementedProfileServiceServer
+}
+
+func (profileFixture) GetProfile(_ context.Context, request *profilev1.GetProfileRequest) (*profilev1.GetProfileResponse, error) {
+	if request.GetUserId() != "visible-peer" {
+		return nil, status.Error(codes.NotFound, "profile not found")
+	}
+	return &profilev1.GetProfileResponse{Profile: &commonv1.PublicProfile{
+		UserId: request.GetUserId(), DisplayName: "Peer Name", Interests: []string{"Reading"},
+	}}, nil
+}
+
+type interactionFixture struct {
+	interactionv1.UnimplementedInteractionServiceServer
+	inboxv1.UnimplementedInboxServiceServer
+}
+
+func (interactionFixture) Like(context.Context, *interactionv1.LikeRequest) (*interactionv1.LikeResponse, error) {
+	return &interactionv1.LikeResponse{Matched: true, ConversationId: "conversation-1"}, nil
+}
+
+func (interactionFixture) ListMatches(context.Context, *interactionv1.ListMatchesRequest) (*interactionv1.ListMatchesResponse, error) {
+	return &interactionv1.ListMatchesResponse{Matches: []*interactionv1.Match{
+		{MatchId: "match-1", ConversationId: "conversation-1", Peer: &commonv1.PublicProfile{UserId: "visible-peer"}},
+		{MatchId: "match-2", ConversationId: "conversation-2", Peer: &commonv1.PublicProfile{UserId: "missing-peer"}},
+	}}, nil
+}
+
+func (interactionFixture) ListLikes(_ context.Context, request *interactionv1.ListLikesRequest) (*interactionv1.ListLikesResponse, error) {
+	if request.GetDirection() != "incoming" {
+		return nil, status.Error(codes.InvalidArgument, "invalid direction")
+	}
+	return &interactionv1.ListLikesResponse{Likes: []*interactionv1.Like{
+		{Peer: &commonv1.PublicProfile{UserId: "visible-peer"}, Matched: true, MatchId: "match-1", ConversationId: "conversation-1"},
+	}}, nil
+}
+
+func (interactionFixture) ListConversations(context.Context, *inboxv1.ListConversationsRequest) (*inboxv1.ListConversationsResponse, error) {
+	return &inboxv1.ListConversationsResponse{Conversations: []*commonv1.ConversationSummary{
+		{ConversationId: "conversation-1", Peer: &commonv1.PublicProfile{UserId: "visible-peer"}},
+	}}, nil
+}
+
 func testGateway(t *testing.T) (*Gateway, <-chan observedRPC) {
 	t.Helper()
 	observations := make(chan observedRPC, 32)
@@ -73,10 +121,10 @@ func testGateway(t *testing.T) (*Gateway, <-chan observedRPC) {
 		t.Fatal(err)
 	}
 	accountv1.RegisterAccountServiceServer(server, accountLoginFixture{})
-	profilev1.RegisterProfileServiceServer(server, &profilev1.UnimplementedProfileServiceServer{})
+	profilev1.RegisterProfileServiceServer(server, profileFixture{})
 	discoveryv1.RegisterDiscoveryServiceServer(server, &discoveryv1.UnimplementedDiscoveryServiceServer{})
-	interactionv1.RegisterInteractionServiceServer(server, &interactionv1.UnimplementedInteractionServiceServer{})
-	inboxv1.RegisterInboxServiceServer(server, &inboxv1.UnimplementedInboxServiceServer{})
+	interactionv1.RegisterInteractionServiceServer(server, interactionFixture{})
+	inboxv1.RegisterInboxServiceServer(server, interactionFixture{})
 	gamev1.RegisterGameServiceServer(server, &gamev1.UnimplementedGameServiceServer{})
 	verificationv1.RegisterVerificationServiceServer(server, &verificationv1.UnimplementedVerificationServiceServer{})
 	moderationv1.RegisterModerationServiceServer(server, &moderationv1.UnimplementedModerationServiceServer{})
@@ -176,6 +224,88 @@ func assertGatewayError(t *testing.T, response *httptest.ResponseRecorder, statu
 	}
 	if response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("sensitive error response may be cached")
+	}
+}
+
+func TestLikeRequiresPublishedTargetProfile(t *testing.T) {
+	gateway, observations := testGateway(t)
+	route := testRoute(t, gateway, "/v1/interaction/like")
+	like := func(target string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(route.Method, route.Path, strings.NewReader(`{"targetUserId":"`+target+`"}`))
+		request.Header.Set("Authorization", "Bearer "+testToken(t, gateway, "verified-user", "user", time.Now().Add(time.Minute)))
+		request.Header.Set("Idempotency-Key", "like-attempt")
+		response := httptest.NewRecorder()
+		gateway.Handler(route)(response, request)
+		return response
+	}
+	assertGatewayError(t, like("missing-peer"), http.StatusNotFound, "NOT_FOUND")
+	observed := readObservedRPC(t, observations)
+	if observed.method != profilev1.ProfileService_GetProfile_FullMethodName {
+		t.Fatalf("missing target reached %s", observed.method)
+	}
+	select {
+	case observed := <-observations:
+		t.Fatalf("missing target reached %s", observed.method)
+	default:
+	}
+
+	response := like("visible-peer")
+	var result interactionv1.LikeResponse
+	if response.Code != http.StatusOK || protojson.Unmarshal(response.Body.Bytes(), &result) != nil ||
+		!result.GetMatched() || result.GetConversationId() != "conversation-1" {
+		t.Fatalf("unexpected like response %d %s", response.Code, response.Body.String())
+	}
+	lookup := readObservedRPC(t, observations)
+	if lookup.method != profilev1.ProfileService_GetProfile_FullMethodName ||
+		lookup.request.(*profilev1.GetProfileRequest).GetUserId() != "visible-peer" {
+		t.Fatalf("unexpected profile lookup %#v", lookup)
+	}
+	write := readObservedRPC(t, observations)
+	if write.method != interactionv1.InteractionService_Like_FullMethodName ||
+		write.request.(*interactionv1.LikeRequest).GetIdempotencyKey() != "like-attempt" ||
+		strings.Join(write.metadata.Get("x-user-id"), ",") != "verified-user" {
+		t.Fatalf("unexpected interaction write %#v", write)
+	}
+}
+
+func TestGatewayEnrichesMatchLikeAndInboxPeers(t *testing.T) {
+	gateway, _ := testGateway(t)
+	list := func(path, body string, output proto.Message) {
+		route := testRoute(t, gateway, path)
+		request := httptest.NewRequest(route.Method, route.Path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+testToken(t, gateway, "verified-user", "user", time.Now().Add(time.Minute)))
+		response := httptest.NewRecorder()
+		gateway.Handler(route)(response, request)
+		if response.Code != http.StatusOK || protojson.Unmarshal(response.Body.Bytes(), output) != nil {
+			t.Fatalf("%s returned %d %s", path, response.Code, response.Body.String())
+		}
+	}
+	var matches interactionv1.ListMatchesResponse
+	list("/v1/interaction/matches", `{}`, &matches)
+	if len(matches.GetMatches()) != 2 {
+		t.Fatalf("unexpected matches %v", matches.GetMatches())
+	}
+	peer := matches.GetMatches()[0].GetPeer()
+	if peer.GetUserId() != "visible-peer" || peer.GetDisplayName() != "Peer Name" ||
+		strings.Join(peer.GetInterests(), ",") != "Reading" ||
+		matches.GetMatches()[1].GetPeer().GetUserId() != "missing-peer" {
+		t.Fatalf("unexpected match peers %v", matches.GetMatches())
+	}
+
+	var liked interactionv1.ListLikesResponse
+	list("/v1/interaction/likes", `{"direction":"incoming"}`, &liked)
+	likes := liked.GetLikes()
+	if len(likes) != 1 || !likes[0].GetMatched() || likes[0].GetConversationId() != "conversation-1" ||
+		likes[0].GetMatchId() != "match-1" || !proto.Equal(likes[0].GetPeer(), peer) {
+		t.Fatalf("unexpected likes %v", likes)
+	}
+
+	var inbox inboxv1.ListConversationsResponse
+	list("/v1/inbox/conversations", `{}`, &inbox)
+	conversations := inbox.GetConversations()
+	if len(conversations) != 1 || conversations[0].GetConversationId() != "conversation-1" ||
+		!proto.Equal(conversations[0].GetPeer(), peer) {
+		t.Fatalf("unexpected conversations %v", conversations)
 	}
 }
 
